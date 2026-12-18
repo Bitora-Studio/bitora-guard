@@ -8,6 +8,10 @@
 // until it has been seen, and an attacker who sends the odd field during the first requests of a route's life is learned as normal. That is why
 // it is off by default (learn: { enabled: true }): turn it on after the app has had a few days of traffic.
 //
+// Below the first level ({ profile: { role: 'admin' } }, the objects of a list) it looks too, but more carefully, because there an object is often a map
+// with names that nobody can foresee (answers by question, stock by product): an inner object whose names keep changing, or look like identifiers, is left
+// alone. Two levels down at most.
+//
 // It can also write down what it learned as an OpenAPI document or as Zod schemas, to paste into your code.
 
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH'])
@@ -30,6 +34,22 @@ export function createSchema({ minSamples = 30, maxRoutes = 200, maxFields = 60,
   }
 
   // observe({ method, tpl, body, status }) -> [{ kind: 'field' | 'type' | 'method', name }]. Learns from the request when it was accepted and nothing was odd.
+  // The objects inside the body: [path, object]. Only the first 20 items of a list are looked at.
+  function inner(body) {
+    const out = []
+    const walk = (v, path, depth) => {
+      if (out.length >= 60) return
+      if (Array.isArray(v)) for (const x of v.slice(0, 20)) x && typeof x === 'object' && !Array.isArray(x) && walk(x, path + '[]', depth)
+      else if (v && typeof v === 'object') {
+        out.push([path, v])
+        if (depth < 2) for (const [k, x] of Object.entries(v).slice(0, maxFields)) walk(x, path + '.' + k, depth + 1)
+      }
+    }
+    for (const [k, v] of Object.entries(body).slice(0, maxFields)) walk(v, k, 1)
+    return out
+  }
+  const dynamicKey = (k) => /^\d|\d{3}|^[0-9a-f-]{16,}$|[^\w$-]/i.test(k) || k.length > 40
+
   function observe({ method, tpl, body, status }) {
     const m = String(method || '').toUpperCase()
     if (!m || m === 'OPTIONS' || m === 'HEAD' || !tpl) return []
@@ -63,6 +83,23 @@ export function createSchema({ minSamples = 30, maxRoutes = 200, maxFields = 60,
       }
     }
 
+    const deep = hasBody ? inner(body) : []
+    if (r && r.n >= minSamples) {
+      let reportedHere = 0
+      for (const [path, obj] of deep) {
+        const p = r.inner.get(path)
+        if (!p || p.open || p.n < minSamples || p.n - p.lastNew < minSamples) continue // not enough seen, or its names still change
+        for (const [k, v] of Object.entries(obj)) {
+          if (reportedHere >= 3) break
+          const types = p.kids.get(k)
+          if (!types) note({ kind: 'field', name: path + '.' + k, key: key + '|' + path + '.' + k })
+          else if (v !== null && types.size && !types.has(typeOf(v))) note({ kind: 'type', name: path + '.' + k, key: key + '|' + path + '.' + k })
+          else continue
+          reportedHere++
+        }
+      }
+    }
+
     // Learn only from what the app accepted and did not look odd.
     if (found.length === 0 && status > 0 && status < 400) {
       const entry = mm || { n: 0, set: new Map() }
@@ -72,7 +109,7 @@ export function createSchema({ minSamples = 30, maxRoutes = 200, maxFields = 60,
         entry.set.set(m, (entry.set.get(m) || 0) + 1)
       }
       if (hasBody && (r || routes.size < maxRoutes)) {
-        const rt = r || { n: 0, fields: new Map() }
+        const rt = r || { n: 0, fields: new Map(), inner: new Map() }
         if (!r) routes.set(key, rt)
         rt.n++
         for (const [k, v] of Object.entries(body).slice(0, maxFields)) {
@@ -81,6 +118,25 @@ export function createSchema({ minSamples = 30, maxRoutes = 200, maxFields = 60,
           if (!rt.fields.has(k)) rt.fields.set(k, f)
           f.count++
           if (v !== null) f.types.add(typeOf(v))
+        }
+        for (const [path, obj] of deep) {
+          const p = rt.inner.get(path) || (rt.inner.size < 20 ? { n: 0, lastNew: 0, open: false, kids: new Map() } : null)
+          if (!p) continue
+          rt.inner.set(path, p)
+          p.n++
+          if (p.open) continue
+          for (const [k, v] of Object.entries(obj)) {
+            if (!p.kids.has(k)) {
+              if (dynamicKey(k) || p.kids.size >= 30) {
+                p.open = true
+                p.kids.clear()
+                break
+              }
+              p.kids.set(k, new Set())
+              p.lastNew = p.n
+            }
+            if (v !== null) p.kids.get(k).add(typeOf(v))
+          }
         }
       }
     }

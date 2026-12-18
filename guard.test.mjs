@@ -59,6 +59,17 @@ test('the address of the visitor is only taken from a source the visitor cannot 
   assert.equal(describe({ method: 'post', originalUrl: '/a/b?x=1', headers: {}, socket: { remoteAddress: '8.8.8.8' } }).path, '/a/b')
 })
 
+// A proxy of yours can reach the guard from an address written in any of the ways of IPv6: it is judged by its number, not by how it starts.
+test('a proxy of yours is recognised by its address, whatever the spelling, and a public visitor is not mistaken for one', () => {
+  const via = (remoteAddress) => ({ method: 'GET', url: '/', headers: { 'x-forwarded-for': '6.6.6.6, 8.8.8.8' }, socket: { remoteAddress } })
+  for (const proxy of ['10.0.0.2', '::ffff:10.0.0.2', '::ffff:a00:2', 'fec0::2', 'fd00::2', 'fe80::2', '::1', '::ffff:127.0.0.1']) {
+    assert.deepEqual([describe(via(proxy)).ip, describe(via(proxy)).ipSource], ['8.8.8.8', 'xff-right'], proxy)
+  }
+  for (const visitor of ['8.8.4.4', '::ffff:8.8.4.4', '2606:4700:4700::1111', '2001:4860:4860::8888']) {
+    assert.equal(describe(via(visitor)).ipSource, 'socket', visitor)
+  }
+})
+
 test('on Vercel the address comes from the header Vercel writes', () => {
   const r = new Request('https://x.test/', { headers: { 'x-vercel-forwarded-for': '8.8.8.8', 'x-forwarded-for': '6.6.6.6' } })
   process.env.VERCEL = '1'
@@ -743,6 +754,28 @@ test('the Shield can be switched off, and an address nobody vouches for earns no
   assert.equal((await g.check(web('/ok'))).action, 'allow', 'but nobody is blamed for it')
 })
 
+// An address is judged by its number: the shield reads the old spellings (decimal, octal, hex, short, IPv4 in IPv6) as the platform does, and does not take a
+// name that merely starts like an address for one.
+const ssrfRules = (shield, url) => scoreOf(shield, { body: { webhook: url } }).matched.map((m) => m.id).filter((id) => id.startsWith('ssrf'))
+
+test('the Shield recognises an internal address in every spelling, and the metadata service too', () => {
+  const shield = createShield({ paranoia: 2 })
+  for (const u of ['http://167772161/', 'http://2130706433/', 'http://012.0.0.1/', 'http://0177.0.0.1/', 'http://0x7f.0.0.1/', 'http://127.1/', 'http://[::ffff:10.0.0.1]/',
+    'http://[::ffff:a00:1]/', 'http://[fec0::1]/', 'http://[fe80::1]/', '//10.0.0.1/', 'http://[::1]:8080/x']) {
+    assert.ok(ssrfRules(shield, u).includes('ssrf.internal-host'), u)
+  }
+  for (const u of ['http://2852039166/', 'http://0251.0376.0251.0376/', 'http://[::ffff:a9fe:a9fe]/', 'http://[::ffff:169.254.169.254]/']) {
+    assert.ok(ssrfRules(shield, u).includes('ssrf.metadata'), u + ' is the metadata service')
+  }
+})
+
+test('the Shield does not take a name that only looks like an address for an internal one', () => {
+  const shield = createShield({ paranoia: 2 })
+  for (const u of ['http://10.0.0.1.evil.com/', 'http://10.example.com/', 'http://192.168.1.1.example.org/', 'http://127.0.0.1.example.com/', 'http://8.8.8.8/', 'http://[2606:4700:4700::1111]/']) {
+    assert.deepEqual(ssrfRules(shield, u), [], u)
+  }
+})
+
 // ---- sinks and flows (guard 2.0, F4) ----
 import { guardFetch, isPublicIp, BlockedUrlError } from './pkg/node.js'
 import http from 'node:http'
@@ -1421,6 +1454,75 @@ test('schema: repeating an attack does not teach the guard that it is normal', (
   assert.equal(s.observe({ method: 'POST', tpl: '/api/p', body: { name: 'a', role: 'admin' }, status: 200 }).length, 1, 'and it is reported again after the hour')
 })
 
+test('schema: it looks inside nested objects and lists, and leaves the objects whose names are data alone', () => {
+  const s = createSchema({ minSamples: 5 })
+  const send = (body) => s.observe({ method: 'POST', tpl: '/api/p', body, status: 200 })
+  const normal = (i) => ({ profile: { name: 'a', address: { city: 'x' } }, items: [{ sku: 'a', qty: 1 }], answers: { ['q' + i]: 'yes' }, stock: { ['prod-' + (1000 + i)]: 2 } })
+  for (let i = 0; i < 45; i++) assert.deepEqual(send(normal(i)), [], 'ordinary traffic, with names that change, says nothing: ' + i)
+  const odd = (change) => {
+    const b = normal(99)
+    change(b)
+    return send(b).map((a) => a.kind + ':' + a.name)
+  }
+  assert.deepEqual(odd((b) => (b.profile.role = 'admin')), ['field:profile.role'])
+  assert.deepEqual(odd((b) => (b.items[0].price = 0)), ['field:items[].price'])
+  assert.deepEqual(odd((b) => (b.profile.name = { $ne: null })), ['type:profile.name'])
+  assert.deepEqual(odd((b) => (b.profile.address.verified = true)), ['field:profile.address.verified'])
+  assert.ok(!JSON.stringify(s.openapi()).includes('role'), 'what it flagged is not learned')
+})
+
+// ---- uploads (W-04) ----
+import { sniffFile, inspectUpload } from './pkg/sinks.js'
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]), Buffer.from('JFIF\0'), Buffer.alloc(64, 7)])
+
+test('upload sink: the content decides, not the name', () => {
+  assert.equal(sniffFile(PNG), 'png')
+  assert.equal(sniffFile(JPG), 'jpg')
+  assert.equal(sniffFile(Buffer.from('RIFF\x10\0\0\0WEBPVP8 ', 'latin1')), 'webp')
+  assert.equal(sniffFile(Buffer.from('%PDF-1.7\n')), 'pdf')
+  assert.equal(sniffFile(Buffer.from('\0\0\0\x1cftypavif', 'latin1')), 'avif')
+  assert.equal(sniffFile(Buffer.from('a,b\n1,2\n')), 'txt')
+  assert.equal(sniffFile(Buffer.from('<?php system($_GET["c"]);')), 'php')
+  assert.equal(sniffFile(Buffer.from('<?xml version="1.0"?><svg onload="x()"></svg>')), 'svg')
+  assert.equal(sniffFile(Buffer.from('<!DOCTYPE html><p>')), 'html')
+  assert.equal(sniffFile(Buffer.from('MZ\x90\0', 'latin1')), 'exe')
+  const why = (bytes, name, options = {}) => inspectUpload(bytes, { name, ...options }).reasons.join()
+  for (const [bytes, name] of [[PNG, 'foto.png'], [JPG, 'foto.jpeg'], [PNG, 'saved-as.jpg'], [JPG, 'Informe v2.0 (final).jpg'], [PNG, ''], [Buffer.from('%PDF-1.4 x'), 'cv.ana.pdf']]) assert.equal(why(bytes, name), '', name)
+  assert.equal(why(Buffer.from('<?php echo 1;'), 'foto.jpg'), 'active_content', 'PHP called .jpg')
+  assert.equal(why(PNG, 'foto.php'), 'executable_name', 'a real image called .php')
+  assert.equal(why(PNG, 'foto.php.jpg'), 'executable_name')
+  assert.equal(why(PNG, 'FOTO.PHTML'), 'executable_name')
+  assert.equal(why(PNG, '.htaccess'), 'executable_name')
+  assert.equal(why(PNG, '../../x.png'), 'executable_name')
+  assert.equal(why(Buffer.concat([JPG, Buffer.from('<?php system($_GET[0]); ?>')]), 'foto.jpg'), 'embedded_code', 'a JPEG with PHP in a comment')
+  assert.equal(why(Buffer.from('<svg xmlns="x"/>'), 'logo.svg'), 'active_content,executable_name')
+  assert.equal(why(Buffer.from('<svg xmlns="x"/>'), 'logo.svg', { allow: ['svg'] }), '', 'only when asked for by name')
+  assert.equal(why(Buffer.from('PK\x03\x04....'), 'a.zip'), 'type_not_allowed')
+  assert.equal(why(Buffer.from('PK\x03\x04....word/document.xml'), 'a.docx', { allow: ['docx'] }), '')
+  assert.equal(why(PNG, 'a.png', { maxBytes: 10 }), 'too_large')
+  assert.equal(why(Buffer.alloc(0), 'a.png'), 'empty')
+})
+
+test('upload sink: a name of its own, reports the reason and not the file, throws only in enforce', () => {
+  const notes = []
+  const sinks = (mode, licensed = true) => createSinks({ options: { mode }, licensed: () => licensed, note: (k, a) => notes.push(a.param) })
+  const good = sinks('enforce').upload(new Uint8Array(PNG), { name: 'mi foto.jpg', allow: ['.PNG'] })
+  assert.equal(good.ok, true)
+  assert.match(good.name, /^[0-9a-f-]{36}\.png$/)
+  assert.equal(good.type, 'image/png')
+  assert.equal(sinks('enforce').upload(PNG.buffer.slice(PNG.byteOffset, PNG.byteOffset + PNG.length), {}).ok, true, 'an ArrayBuffer too')
+  const bad = sinks('observe').upload(Buffer.from('<?php 1;'), { name: 'secreto.php' })
+  assert.equal(bad.ok, false)
+  assert.equal(notes.pop(), 'upload.active_content')
+  assert.throws(() => sinks('enforce').upload(Buffer.from('<?php 1;'), { name: 'x.jpg' }), BlockedSinkError)
+  notes.length = 0
+  assert.equal(sinks('enforce', false).upload(Buffer.from('<?php 1;'), { name: 'x.php' }).ok, true, 'without a licence it refuses nothing')
+  assert.equal(notes.length, 0)
+  assert.throws(() => sinks('observe').upload({ name: 'a File by mistake' }), TypeError)
+})
+
 // ---- circuit breaker and off switch ----
 
 import { createBreaker } from './pkg/breaker.js'
@@ -1656,4 +1758,196 @@ test('model output: aiOutput.check reports only the kind, redacts in enforce mod
   assert.deepEqual((await g.aiOutput.check('todo bien')).kinds, [])
   const inert = realCreateGuard({ secret: 'k', mode: 'enforce' }) // no licence
   assert.deepEqual(await inert.aiOutput.check('sk_live_' + 'a'.repeat(24)), { kinds: [], text: 'sk_live_' + 'a'.repeat(24) })
+})
+
+// ---- edge.js: what arrives and what the answer says of itself (SERVER_NEXT_MIDDLEWARE_SUBREQUEST, SERVER_HOST_HEADER_UNTRUSTED,
+// SERVER_OPEN_REDIRECT, SERVER_AUTH_RESPONSE_CACHEABLE, SERVER_STATIC_SUFFIX_ON_DYNAMIC, SERVER_CORS_REFLECTED_CREDENTIALS) ----
+
+test('SERVER_NEXT_MIDDLEWARE_SUBREQUEST: the internal header of Next.js from the network is refused in enforce mode; from a private address it is not an attack', async () => {
+  const { guard, sent } = watched({ mode: 'enforce' })
+  const d = await guard.check(web('/dashboard', { ip: '8.8.4.4', headers: { 'x-middleware-subrequest': 'middleware:middleware:middleware:middleware:middleware' } }))
+  assert.equal(d.status, 400)
+  assert.equal(d.reason, 'middleware_subrequest')
+  const inside = await guard.check(web('/dashboard', { ip: '10.0.0.9', headers: { 'x-middleware-subrequest': 'middleware' } }))
+  assert.equal(inside.action, 'allow', 'the request that Next sends to itself is not an attack')
+  assert.equal((await guard.check(web('/dashboard', { ip: '8.8.4.4' }))).action, 'allow', 'no header, no finding')
+  await guard.flush()
+  const ev = sent.find((e) => e.kind === 'next_middleware_subrequest')
+  assert.ok(ev && ev.ip === '8.8.4.4' && ev.action === 'blocked')
+  assert.ok(!JSON.stringify(sent).includes('middleware:middleware'), 'the value of the header is never sent')
+  // In observe mode it reports and lets it through.
+  const o = watched({ mode: 'observe' })
+  assert.equal((await o.guard.check(web('/', { ip: '8.8.4.4', headers: { 'x-middleware-subrequest': 'x' } }))).action, 'allow')
+  await o.guard.flush()
+  assert.ok(o.sent.some((e) => e.kind === 'next_middleware_subrequest' && e.would_have === true))
+})
+
+test('SERVER_HOST_HEADER_UNTRUSTED: only on routes that build an e-mail link, only with a list of hosts, never the value', async () => {
+  const { guard, sent } = watched({ host: { allowed: ['shop.example.com', '*.preview.example.com'] } })
+  await guard.check(web('/api/reset-password', { ip: '8.8.4.4', headers: { 'x-forwarded-host': 'evil.example' } }))
+  await guard.check(web('/api/reset-password', { ip: '8.8.4.4', headers: { host: 'pr-12.preview.example.com' } }))
+  await guard.check(web('/products', { ip: '8.8.4.4', headers: { 'x-forwarded-host': 'evil.example' } }))
+  await guard.flush()
+  const found = sent.filter((e) => e.kind === 'host_untrusted')
+  assert.equal(found.length, 1, JSON.stringify(found))
+  assert.equal(found[0].param, 'x-forwarded-host')
+  assert.ok(!JSON.stringify(sent).includes('evil.example'))
+  const off = watched()
+  await off.guard.check(web('/api/reset-password', { ip: '8.8.4.4', headers: { 'x-forwarded-host': 'evil.example' } }))
+  await off.guard.flush()
+  assert.ok(!off.sent.some((e) => e.kind === 'host_untrusted'), 'without a list of hosts there is nothing to compare with')
+})
+
+test('SERVER_OPEN_REDIRECT: a parameter that sends visitors to several other sites, not a sign-in with one provider', async () => {
+  const { guard, sent } = watched({ redirects: { allow: ['accounts.example-idp.com'] } })
+  const redirect = (path, to) => guard.observe(web(path), { status: 302, headers: new Headers({ location: to }) })
+  redirect('/go?next=https%3A%2F%2Fevil-one.example%2F', 'https://evil-one.example/')
+  await guard.flush()
+  assert.ok(!sent.some((e) => e.kind === 'open_redirect'), 'one destination is not enough')
+  redirect('/go?next=https%3A%2F%2Fevil-two.example%2Fx', 'https://evil-two.example/x')
+  redirect('/login?next=https%3A%2F%2Faccounts.example-idp.com%2Fa', 'https://accounts.example-idp.com/a')
+  redirect('/go?other=https%3A%2F%2Fevil-three.example%2F', 'https://evil-three.example/')
+  redirect('/go?next=%2Fdashboard', '/dashboard')
+  await guard.flush()
+  const found = sent.filter((e) => e.kind === 'open_redirect')
+  assert.equal(found.length, 1, JSON.stringify(found))
+  assert.equal(found[0].param, 'next')
+  assert.equal(found[0].host, 'evil-two.example')
+  assert.ok(!JSON.stringify(found).includes('/x'), 'neither the path nor the query of the destination travels')
+})
+
+test('SERVER_AUTH_RESPONSE_CACHEABLE and SERVER_STATIC_SUFFIX_ON_DYNAMIC: answers made for a user that a cache could keep', async () => {
+  const { guard, sent } = watched()
+  const withSession = (path) => web(path, { headers: { cookie: 'session=abc' } })
+  const answer = (path, headers, ct = 'application/json', session = true) => guard.observe(session ? withSession(path) : web(path), { status: 200, headers: new Headers({ 'content-type': ct, ...headers }) })
+  answer('/api/me', {})
+  answer('/api/orders/1', { 'cache-control': 'private, no-store' })
+  answer('/api/me2', {}, 'application/json', false)
+  answer('/api/data', { 'cache-control': 'public, max-age=60' })
+  answer('/account/profile.css', { 'cache-control': 'private' }, 'text/html')
+  answer('/static/app.css', {}, 'text/css')
+  await guard.flush()
+  const cacheable = sent.filter((e) => e.kind === 'auth_response_cacheable').map((e) => e.path).sort()
+  assert.deepEqual(cacheable, ['/api/data', '/api/me'])
+  const suffix = sent.filter((e) => e.kind === 'static_suffix_dynamic').map((e) => e.path)
+  assert.deepEqual(suffix, ['/account/profile.css'])
+})
+
+test('SERVER_CORS_REFLECTED_CREDENTIALS: the origin that asked, with credentials, when it is not yours; null too', async () => {
+  const { guard, sent } = watched({ cors: { allowed: ['https://app.example.com'] } })
+  const cors = (path, origin, acao, acac = 'true') => guard.observe(web(path, { headers: { origin } }), { status: 200, headers: new Headers({ 'access-control-allow-origin': acao, 'access-control-allow-credentials': acac }) })
+  cors('/api/a', 'https://evil.example', 'https://evil.example')
+  cors('/api/b', 'https://app.example.com', 'https://app.example.com')
+  cors('/api/c', 'https://shop.example.com', 'https://shop.example.com')
+  cors('/api/d', 'https://evil.example', 'https://evil.example', 'false')
+  cors('/api/e', 'https://evil.example', '*')
+  cors('/api/f', 'null', 'null')
+  await guard.flush()
+  const found = sent.filter((e) => e.kind === 'cors_reflected_credentials')
+  assert.deepEqual(found.map((e) => e.path + ':' + e.param).sort(), ['/api/a:origin', '/api/f:null'])
+  assert.ok(!JSON.stringify(sent).includes('evil.example'), 'the origin is never sent')
+})
+
+// ---- SERVER_ADMIN_NO_AUTH and SERVER_FORWARDED_HOST_UNTRUSTED ----
+
+test('SERVER_ADMIN_NO_AUTH: an admin route that gives JSON to a request with no session; not a page, not a sign-in, not with a session', async () => {
+  const { guard, sent } = watched()
+  const answer = (path, { session = false, ct = 'application/json', status = 200 } = {}) =>
+    guard.observe(session ? web(path, { headers: { cookie: 'session=abc' } }) : web(path), { status, headers: new Headers({ 'content-type': ct }) })
+  answer('/api/admin/users')
+  answer('/admin/dashboard', { ct: 'text/html; charset=utf-8' })
+  answer('/api/admin/login')
+  answer('/api/admin/orders', { session: true })
+  answer('/api/admin/denied', { status: 401 })
+  answer('/api/products')
+  await guard.flush()
+  const found = sent.filter((e) => e.kind === 'admin_no_auth').map((e) => e.path)
+  assert.deepEqual(found, ['/api/admin/users'])
+  assert.ok(!JSON.stringify(sent).includes('session=abc'), 'no credential travels')
+})
+
+test('SERVER_FORWARDED_HOST_UNTRUSTED: only the name of the header, only when no proxy is declared as trusted', async () => {
+  const { guard, sent } = watched()
+  await guard.check(web('/products', { ip: '8.8.4.4', headers: { host: 'shop.example.com', 'x-forwarded-host': 'evil.example' } }))
+  await guard.check(web('/products', { ip: '8.8.4.4', headers: { host: 'shop.example.com', 'x-forwarded-host': 'shop.example.com' } }))
+  await guard.flush()
+  const found = sent.filter((e) => e.kind === 'forwarded_host_untrusted')
+  assert.equal(found.length, 1)
+  assert.equal(found[0].param, 'x-forwarded-host')
+  assert.ok(!JSON.stringify(sent).includes('evil.example'))
+  const trusted = watched({ proxy: { trusted: true } })
+  await trusted.guard.check(web('/products', { ip: '8.8.4.4', headers: { host: 'shop.example.com', 'x-forwarded-host': 'evil.example' } }))
+  await trusted.guard.flush()
+  assert.ok(!trusted.sent.some((e) => e.kind === 'forwarded_host_untrusted'), 'a trusted proxy sets that header on purpose')
+})
+
+// ---- SERVER_OTP_PUMPING and the spread of one target over many networks (guard.spread, guard.otp) ----
+
+test('guard.opaque: the same value gives the same identifier, another secret another one, and the value is not in it', async () => {
+  const a = createGuard({ secret: 'bsk_one' })
+  const b = createGuard({ secret: 'bsk_two' })
+  const x = await a.opaque('+34 600 000 000')
+  assert.equal(x, await a.opaque(' +34 600 000 000 '), 'a stable identifier')
+  assert.match(x, /^[0-9a-f]{24}$/)
+  assert.notEqual(x, await b.opaque('+34 600 000 000'), 'every site has its own')
+  assert.ok(!x.includes('600'))
+})
+
+test('guard.spread and guard.otp send an opaque key and a prefix, never the value', async () => {
+  const bodies = []
+  const fetch = async (url, init = {}) => {
+    if (url.includes('/guard/decide')) {
+      bodies.push(JSON.parse(init.body))
+      return { ok: true, json: async () => ({ action: 'allow', reasons: [] }) }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  const guard = createGuard({ secret: 'bsk_one', apiUrl: 'https://bitora.test', fetch })
+  await guard.spread({ name: 'login', target: 'ana@example.com', ip: '8.8.4.4', ipSource: 'socket' })
+  await guard.otp.sent({ prefix: '+234', ip: '8.8.4.4', ipSource: 'socket' })
+  await guard.otp.verified({ prefix: '+234' })
+  assert.equal(bodies.length, 3)
+  assert.equal(bodies[0].kind, 'spread')
+  assert.match(bodies[0].key, /^[0-9a-f]{24}$/)
+  assert.deepEqual([bodies[1].kind, bodies[1].prefix, bodies[1].outcome], ['otp', '+234', 'sent'])
+  assert.deepEqual([bodies[2].kind, bodies[2].outcome], ['otp', 'verified'])
+  assert.ok(!JSON.stringify(bodies).includes('ana@example.com'), 'the target never leaves in the clear')
+})
+
+// ---- how an internal address is spelled (the "10.*" mistake: judging a host by its text) ----
+// guardFetch takes the host as the URL parser of the platform reads it (decimal, octal, hex and short forms become dotted decimal), asks the resolver for
+// every address of a name and judges each ADDRESS by its number. These are the spellings that fool a comparison of text. A name that merely starts like an
+// address is not refused when it resolves to a public one (nothing in the text says where a name goes).
+test('guardFetch refuses every spelling of an internal address, and lets through a name that only looks internal', async () => {
+  const dns = { '127.0.0.1.nip.io': ['127.0.0.1'], '10.0.0.1.nip.io': ['10.0.0.1'], 'rebind.example.com': ['93.184.216.34', '10.0.0.1'],
+    '10.0.0.1.evil.com': ['93.184.216.34'], '10.example.com': ['93.184.216.34'], 'localhost.example.com': ['93.184.216.34'] }
+  const refused = [
+    'http://10.0.0.1/', 'http://167772161/', 'http://012.0.0.1/', 'http://0177.0.0.1/', 'http://0x7f.0.0.1/', 'http://0xa000001/', 'http://127.1/', 'http://0/', 'http://2130706433/', 'http://10.1/',
+    'http://[::ffff:10.0.0.1]/', 'http://[::ffff:a00:1]/', 'http://[::ffff:7f00:1]/', 'http://[::ffff:169.254.169.254]/',
+    'http://[::1]/', 'http://[::]/', 'http://[fe80::1]/', 'http://[fc00::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::a00:1]/', 'http://[2002:a00:1::]/', 'http://[::10.0.0.1]/',
+    'http://[2001:0:4136:e378:8000:63bf:f5ff:fffe]/',
+    'http://127.0.0.1.nip.io/', 'http://10.0.0.1.nip.io/', 'http://rebind.example.com/', 'http://169.254.169.254/latest/meta-data/', 'http://10.0.0.1:80/',
+  ]
+  for (const u of refused) {
+    const { f, calls } = sink({ dns })
+    await assert.rejects(() => f(u), (e) => e instanceof BlockedUrlError, u + ' must be refused')
+    assert.equal(calls.length, 0, u + ' must never be connected to')
+  }
+  // userinfo makes the text say one host while the connection could go to another: refused outright
+  for (const u of ['http://evil.com@10.0.0.1/', 'http://10.0.0.1@evil.com/', 'http://user:pw@127.0.0.1/']) {
+    const { f } = sink({ dns })
+    await assert.rejects(() => f(u), (e) => e instanceof BlockedUrlError && e.reason === 'credentials', u)
+  }
+  for (const u of ['http://10.0.0.1.evil.com/', 'http://10.example.com/', 'http://localhost.example.com/', 'http://8.8.8.8/', 'http://[::ffff:8.8.8.8]/']) {
+    const { f, calls } = sink({ dns })
+    await f(u)
+    assert.equal(calls.length, 1, u + ' resolves to a public address: it goes through')
+  }
+})
+
+test('isPublicIp: the IPv6 ranges that stand for no public host (site-local, Teredo) and the spellings that are not addresses', () => {
+  for (const x of ['fec0::1', 'feff::1', '2001:0:4136:e378:8000:63bf:f5ff:fffe', '100::1', '::10.0.0.1', '64:ff9b::a00:1', '2002:a00:1::', '::ffff:a00:1']) assert.equal(isPublicIp(x), false, x)
+  for (const x of ['8.8.8.8', '::ffff:8.8.8.8', '2606:4700:4700::1111', '2001:4860:4860::8888']) assert.equal(isPublicIp(x), true, x)
+  // what is not an address in its canonical spelling is never taken for a public one
+  for (const x of ['010.0.0.1', '1.2.3', '1.2.3.256', 'localhost', '', '10.0.0.1.evil.com', '[::1', '1::2::3']) assert.equal(isPublicIp(x), false, x)
 })

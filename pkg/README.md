@@ -28,6 +28,18 @@ see the answer; Deno does it in `bitoraDeno`).
 | `trap_hit` | a request for `/.env`, `/.git/`, `/wp-login.php`, `/phpmyadmin`... A site that really runs one lists it in `traps.except` | on, blocks when enforcing |
 | `csrf_cross_site` | a POST/PUT/PATCH/DELETE with `Sec-Fetch-Site: cross-site` (exempt: `csrf.exempt`) | **report only** until `csrf.block: true` |
 | `request_abuse` | URL over 8192 characters; a body over `limits.maxBodyBytes`; a method not in `limits.methods` | URL on; the rest off |
+| `next_middleware_subrequest` | the internal header `x-middleware-subrequest` of Next.js on a request from the network (CVE-2025-29927). One from a private address (Next talking to itself) is ignored | on, answers `400` when enforcing (`next.block`) |
+| `host_untrusted` | the `Host` or `X-Forwarded-Host` of a request to a route that builds an e-mail link (`reset`, `forgot`, `magic`, `invite`, `verify`...) is not in `host.allowed` (exact or `*.example.com`). Only the header NAME is reported | needs `host.allowed`; report only |
+| `open_redirect` | a 3xx to another site whose address came from a redirect parameter (`next`, `redirect`, `returnUrl`, `continue`...), on a route that has sent visitors to `redirects.minDestinations` (2) different hosts in a day. Reports the parameter name and the destination host only (`redirects.allow` for your own sign-in provider) | on, report only |
+| `auth_response_cacheable` | an answer to a request that came with a cookie or `Authorization`, 200 page or JSON from an API or account route, without `Cache-Control: private` or `no-store`. It sees your server, not your CDN: confirming a cache keeps it needs a manual test | on, report only |
+| `static_suffix_dynamic` | a path that ends in `.css`, `.js`, `.png`... but answers a page or JSON made for a signed-in user (web cache deception) | on, report only |
+| `cors_reflected_credentials` | `Access-Control-Allow-Origin` equal to the `Origin` of the request, with `Allow-Credentials: true`, when that origin is not your host nor in `cors.allowed`; `null` too. Only whether it was `origin` or `null` is reported | on, report only |
+| `admin_no_auth` | an administrator route (`admin`, `backoffice`, `manage`, `staff`…) that answers 200 with JSON to a request with no session or credential. A page (HTML) does not count, nor do sign-in paths. Reports the route template only (`admin.segments`) | on, report only |
+| `forwarded_host_untrusted` | `X-Forwarded-Host` or `X-Host` different from `Host`, with no proxy declared as trusted (`proxy.trusted`). Reports the header name only, once a day per route; information | on, report only |
+| `guard.spread({ name, target, ip })` | whether one target (an account, a phone number; it travels as an opaque identifier, `guard.opaque()`) is asked about from many different networks, with state shared by every instance of your server | on, report only |
+| `guard.otp.sent({ prefix, ip })` / `guard.otp.verified({ prefix })` | codes sent and codes completed by dial prefix or country; a prefix with many codes and almost none completed (or far fewer than usual) is reported as `SERVER_OTP_PUMPING` (SMS pumping), and the call answers block for that prefix in enforce mode | on, report only |
+
+The last four read the HEADERS of the answer: the adapters for Express, Hono, Deno and `guard.route()` (Next.js route handlers) pass them to `guard.observe(req, { status, headers })`; if you call `observe` yourself, pass `headers` too.
 
 Tell it who the user is (`user: (req) => id`) and where logins happen (`login: { paths: ['/api/login'] }`). Events from your own
 code: `guard.auth.failed({ req, username })`, `guard.auth.succeeded(...)` and `guard.event('price_tampered', { req })`.
@@ -153,6 +165,20 @@ sink.filterValue(req.query.name)         // a value you put inside a PostgREST .
 sink.pick(req.body, ['name', 'email'])   // only the fields you allow reach .insert() / .update()
 ```
 
+An uploaded file is judged by its content, not by its name or by the type the browser declares:
+
+```js
+const file = (await req.formData()).get('file')
+const bytes = new Uint8Array(await file.arrayBuffer())
+const up = sink.upload(bytes, { name: file.name, allow: ['png', 'jpg', 'webp', 'pdf'], maxBytes: 5 * 1024 * 1024 })
+if (!up.ok) return new Response('File not accepted', { status: 415 })   // up.reasons says why
+await storage.upload(up.name, bytes, { contentType: up.type })          // a random name with the extension of the real content
+```
+
+It refuses PHP, HTML, SVG, scripts and programs unless you list them, a name that a server could run (`photo.php.jpg`), an image with PHP inside and
+anything that is not one of your types. An image saved with the wrong image extension is accepted and renamed. It does not look for malware, and it
+cannot know what is inside a PDF, an Office document or a ZIP: keep uploads out of the folders your web serves.
+
 In `observe` a sink never throws: it lets the call through and reports the NAME of the sink (never the value). In `enforce` it throws a
 `BlockedSinkError`; `pick` always drops the extra fields, which is the fix, and reports their names. Parameterised queries remain the right
 fix for SQL: `sink.sql` is for the places where you still build it as text.
@@ -166,11 +192,12 @@ receives), which is why it is off by default. For other frameworks pass the body
 
 ## Learning what each route receives
 
-`createGuard({ learn: { enabled: true } })` learns, per route, which top-level JSON fields arrive (names and types, never values) and which methods
+`createGuard({ learn: { enabled: true } })` learns, per route, which JSON fields arrive (names and types, never values) and which methods
 are used. Once it has seen enough, it reports a **field nobody sends** (the shape of a mass-assignment attempt: `role`, `is_admin`, `price`), a
 **field that changes type** (a string that is suddenly an object: a NoSQL operator) and a **method the route never saw**. It blocks nothing, and it
 never learns from a request it flagged. Turn it on after a few days of ordinary traffic; a legitimate new optional field looks odd until it is
-seen. What it has learned can be written down for your code: `guard.schema.zod()` (strict Zod schemas) and `guard.schema.openapi()`.
+seen. It also looks inside nested objects and lists (`profile.role`, `items[].price`), two levels down, and leaves alone the objects whose field names
+are data (answers by question, stock by product). What it has learned can be written down for your code: `guard.schema.zod()` (strict Zod schemas) and `guard.schema.openapi()`.
 
 ## Shadow rules
 

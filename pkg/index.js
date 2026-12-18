@@ -4,14 +4,16 @@
 // site stays up. In "observe" mode (the default) it never blocks anything: it only reports what it would have done.
 
 import { createDetector, isTrap, jsonShape, template } from './detect.js'
-import { canary as canaryOf, redact as redactOut, scan as scanOut } from './aiout.js'
+import { canary as canaryOf, opaque as opaqueOf, redact as redactOut, scan as scanOut } from './aiout.js'
 import { createBreaker } from './breaker.js'
 import { cspHeaders, makeNonce, parseReports } from './csp.js'
 import { createLicense } from './license.js'
 import { scanResponse } from './leaks.js'
 import { createSchema } from './schema.js'
+import { isPrivateIp } from './addr.js'
 import { createShield } from './shield.js'
 import { memoryStore } from './store.js'
+import { createEdge, edgeDefaults, headerOf } from './edge.js'
 
 const DEFAULTS = {
   apiUrl: 'https://security.bitora.es',
@@ -68,6 +70,8 @@ const DEFAULTS = {
   // guard.headers() and guard.reports(): where the browser sends what the report-only policy would have refused (a path of your own site),
   // and how many reports one instance accepts per hour (anybody can post to that path, so what arrives is a hint, never proof).
   csp: { reportPath: '/_bitora/r', maxPerHour: 200 },
+  // What arrives and what the answer says of itself (see edge.js): the internal header of Next.js, a Host that is not yours, redirects, caching, CORS.
+  ...edgeDefaults,
 }
 
 // Mail domains that exist to receive one message and be thrown away. A short list of the best known ones, kept here so
@@ -122,11 +126,12 @@ const isCreate = (path) => {
 
 const AUTOMATION = /(curl|wget|python-requests|python-urllib|httpx|aiohttp|go-http-client|okhttp|java\/|libwww|scrapy|node-fetch|axios|undici|headlesschrome|phantomjs|puppeteer|playwright|selenium|postmanruntime|insomnia)/i
 
-const PRIVATE_IP = /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fc|fd|fe80)/i
+// A client address of a private network, judged by its number (see isPrivateIp): ::ffff:10.0.0.1, ::ffff:a00:1 and fec0::1 count too.
+const PRIVATE_IP = { test: isPrivateIp }
 
 function merge(base, extra = {}) {
   const out = { ...base, ...extra }
-  for (const k of ['rateLimit', 'bots', 'remote', 'report', 'ai', 'signup', 'login', 'traps', 'csrf', 'limits', 'shield', 'breach', 'decide', 'learn', 'csp']) out[k] = { ...base[k], ...(extra[k] || {}) }
+  for (const k of ['rateLimit', 'bots', 'remote', 'report', 'ai', 'signup', 'login', 'traps', 'csrf', 'limits', 'shield', 'breach', 'decide', 'learn', 'csp', 'next', 'host', 'redirects', 'cors', 'cache', 'proxy', 'admin']) out[k] = { ...base[k], ...(extra[k] || {}) }
   return out
 }
 
@@ -149,7 +154,8 @@ export function resolveIp(req, h, o = {}) {
   const xff = String(h('x-forwarded-for') || '').split(',').map((x) => x.trim()).filter(Boolean)
   if (o.trustProxy > 0 && xff.length) return [xff[Math.max(0, xff.length - o.trustProxy)], 'xff-right']
   const socket = req.socket?.remoteAddress || ''
-  if (socket && !PRIVATE_IP.test(socket.replace(/^::ffff:/, ''))) return [socket, 'socket'] // a direct connection: nothing can have been forged
+  // the private test reads the address as a number: stripping the ::ffff: prefix first would turn ::ffff:a00:2 (10.0.0.2) into the text a00:2, which is nothing
+  if (socket && !PRIVATE_IP.test(socket)) return [socket, 'socket'] // a direct connection: nothing can have been forged
   if (socket && xff.length) return [xff[xff.length - 1], 'xff-right'] // one proxy of yours in front: the address it saw
   if (socket) return [socket, 'socket']
   return ['', 'none']
@@ -171,8 +177,10 @@ export function describe(req, opts = {}) {
   const o = typeof opts === 'string' ? { ipHeader: opts } : opts
   const h = (name) => (typeof req.headers?.get === 'function' ? req.headers.get(name) : req.headers?.[name.toLowerCase()]) || ''
   let path = '/'
+  let urlHost = ''
   try {
     path = typeof req.headers?.get === 'function' ? new URL(req.url).pathname : (req.originalUrl || req.url || '/').split('?')[0]
+    if (typeof req.headers?.get === 'function') urlHost = new URL(req.url).host
   } catch {
     /* keep "/" */
   }
@@ -189,6 +197,14 @@ export function describe(req, opts = {}) {
     urlLength: String(req.originalUrl || req.url || '').length,
     search: searchOf(req),
     referer: h('referer'),
+    // For edge.js: which host the request was for and which it says it was forwarded for, whether it came with a session or a credential (a yes or
+    // a no, never the value), the origin it comes from, and whether it carries the internal header of Next.js (only that it is there).
+    host: h('host') || urlHost,
+    forwardedHost: h('x-forwarded-host'),
+    xHost: h('x-host'),
+    origin: h('origin'),
+    authed: Boolean(h('cookie') || h('authorization')),
+    subrequest: Boolean(h('x-middleware-subrequest')),
   }
 }
 
@@ -244,6 +260,7 @@ export function createGuard(options = {}) {
   const learned = createSchema({ minSamples: o.learn.minSamples, now })
   const detector = createDetector({ now, detect: o.detect })
   const shield = createShield(o.shield)
+  const edge = createEdge(o, now)
 
   // The Shield on one request. Returns a verdict to apply (or null) and reports what matched: rule ids and parameter
   // NAMES, never values. In observe mode the finding says what would have been done.
@@ -293,10 +310,11 @@ export function createGuard(options = {}) {
   function reportFinding(f, ipSource, action, wouldHave) {
     if (!o.report.enabled || !o.secret) return
     if (f.ip && PRIVATE_IP.test(f.ip)) return
-    const key = f.rule + '|' + (f.ip || '') + '|' + f.path + '|' + (f.param || '') // two different things on one route are two events
+    const key = f.rule + '|' + (f.ip || '') + '|' + f.path + '|' + (f.param || '') + '|' + (f.host || '') // two different things on one route are two events
     const e = { kind: f.rule, ip: f.ip || '', path: f.path || '/', count: f.count, window_s: f.windowSec, score: f.points, action, ip_source: ipSource || 'none' }
     if (wouldHave) e.would_have = true
     if (f.param) e.param = f.param
+    if (f.host) e.host = String(f.host).slice(0, 253)
     if (f.rules) e.rules = f.rules
     events.set(key, e)
     flushIfDue()
@@ -454,6 +472,16 @@ export function createGuard(options = {}) {
         verdict = verdict || v
         reportFinding({ rule: 'csrf_cross_site', ip: r.ip, path: template(r.path).template, count: 1, windowSec: 0, points: 2 }, r.ipSource, v && enforcing() ? 'blocked' : 'reported', Boolean(v) && !enforcing())
       }
+      // The internal header of Next.js on a request from the outside (CVE-2025-29927): it is how the middleware is skipped. A request that Next itself
+      // sends to itself comes from a private address, so only one from the network counts.
+      if (o.next.enabled && r.subrequest && hasIp && !PRIVATE_IP.test(r.ip)) {
+        if (r.ipSource !== 'none') detector.score(r.ip, 4, t)
+        const v = o.next.block ? deny(400, 'middleware_subrequest') : null
+        verdict = verdict || v
+        reportFinding({ rule: 'next_middleware_subrequest', ip: r.ip, path: template(r.path).template, count: 1, windowSec: 0, points: 4 }, r.ipSource, v && enforcing() ? 'blocked' : 'reported', Boolean(v) && !enforcing())
+      }
+      // A Host (or X-Forwarded-Host) that is not yours on a route that builds a link for an e-mail.
+      for (const f of edge.request(r)) reportFinding({ ...f, ip: r.ip }, r.ipSource, 'reported', false)
       // The Shield: path, query, headers and the body when it is already parsed (Express) or handed over by the adapter
       {
         const body = extra.body !== undefined ? extra.body : req.body && typeof req.body === 'object' && typeof req.body.getReader !== 'function' ? req.body : undefined
@@ -548,6 +576,8 @@ export function createGuard(options = {}) {
         if (ok || failed) found.push(...detector.auth({ ip: r.ip, account: a.account, ok, unknownUser: a.reason === 'unknown_user', path: template(r.path).template }))
       }
       found.push(...detector.response({ ip: r.ip, path: r.path, status, method: r.method, user, id: a.id }))
+      // What the answer says of itself (headers: the ones the adapter hands over).
+      if (a.headers) found.push(...edge.response(r, status, a.headers))
       // What does not fit what this route normally receives (names and types only; it never blocks).
       if (o.learn.enabled) {
         const tpl = template(r.path).template
@@ -634,9 +664,11 @@ export function createGuard(options = {}) {
         }
       }
       let status = 500
+      let headers
       try {
         const res = await handler(request, ctx)
         status = res?.status || 200
+        headers = res?.headers
         return res
       } finally {
         let account = ''
@@ -651,7 +683,7 @@ export function createGuard(options = {}) {
         } catch {
           /* observing must not change what the app answers */
         }
-        observe(request, { status, account, id, login: opts.login })
+        observe(request, { status, account, id, login: opts.login, headers })
       }
     }
   }
@@ -898,7 +930,7 @@ export function createGuard(options = {}) {
         const res = await doFetch(o.apiUrl + '/api/v1/guard/decide', {
           method: 'POST',
           headers: { authorization: 'Bearer ' + o.secret, 'content-type': 'application/json' },
-          body: JSON.stringify({ kind, email: a.email, user: a.user, ip: x.ip, ip_source: x.ipSource }),
+          body: JSON.stringify({ kind, email: a.email, user: a.user, ip: x.ip, ip_source: x.ipSource, name: a.name, key: a.key, prefix: a.prefix, outcome: a.outcome, max_networks: a.maxNetworks, window_s: a.windowS }),
           signal: ctl?.signal,
         })
         if (!res.ok) throw new Error('status ' + res.status)
@@ -977,6 +1009,17 @@ export function createGuard(options = {}) {
     decide: async (kind, a) => ((await lic.ready()) ? decide(kind, a) : idle),
     isBreached: async (password) => ((await lic.ready()) ? isBreached(password) : { breached: false, count: 0, checked: false }),
     accountOf,
+    // opaque(value): the identifier to send to Bitora in place of a phone number, an e-mail or an account (see aiout.js).
+    opaque: (value) => opaqueOf(o.secret, value),
+    // Spread over many addresses (state shared by every instance of your server): spread({ name, target, ip }) says whether one target (an account, a
+    // phone number: it travels as an opaque identifier) is being asked about from many different networks; otp.sent({ prefix, ip }) and
+    // otp.verified({ prefix }) count the codes you send and the ones that are completed, by dial prefix or country, and say whether a prefix looks like
+    // SMS pumping. Short timeout, allow if Bitora does not answer.
+    spread: async ({ name, target, ip, ipSource, maxNetworks, windowS } = {}) => ((await lic.ready()) ? decide('spread', { name, key: await opaqueOf(o.secret, target), ip, ipSource, maxNetworks, windowS }) : idle),
+    otp: {
+      sent: async ({ prefix, ip, ipSource } = {}) => ((await lic.ready()) ? decide('otp', { prefix, outcome: 'sent', ip, ipSource }) : idle),
+      verified: async ({ prefix } = {}) => ((await lic.ready()) ? decide('otp', { prefix, outcome: 'verified' }) : idle),
+    },
     flush: () => (lic.usable() ? flush() : Promise.resolve()),
     ai,
     signup: (a) => (lic.usable() ? signup(a) : { action: 'allow', reasons: [] }),

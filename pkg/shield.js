@@ -10,6 +10,8 @@
 // catch more and are wrong more often (a sentence that reads like SQL). Exclusions silence a rule on a parameter or route.
 // Only the NAME of a parameter and the id of a rule leave the server, never the value.
 
+import { canonicalHost, isInternalHost } from './addr.js'
+
 const MAX_VALUES = 200
 const MAX_LEN = 4000
 const SQL_WORDS = 'select|insert|update|delete|drop|create|alter|truncate|exec|execute|union|merge|declare|waitfor|raiserror|shutdown'
@@ -74,9 +76,18 @@ const sqlView = (s) =>
 
 const OPERATORS = new Set(['$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin', '$where', '$regex', '$exists', '$or', '$and', '$nor', '$expr', '$function', '$accumulator', '$elemmatch'])
 
+// What aims a request at the inside of a network. Two ways of seeing it are used together, because each misses what the other sees: the regular expression
+// below reads the text of the host (cheap, and it knows the names that only exist inside a network, such as metadata.google.internal), and isInternalHost
+// reads its NUMBER after the URL parser of the platform has turned the old spellings into one (decimal, octal, hex, short forms, IPv6 and IPv4 inside
+// IPv6: http://012.0.0.1/, http://127.1/, http://[fe80::1]/). Neither resolves names: a name that merely starts like an address (10.0.0.1.evil.com) is not
+// internal from its text, and where a name really goes is what guardFetch checks.
 const PRIVATE_HOST =
   /^(localhost|0\.0\.0\.0|\[?::1\]?|\[?::ffff:[\da-f.:]+\]?|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|0x[\da-f]+|\d{8,10}|[a-z0-9.-]+\.(internal|local|localhost))$/i
 const METADATA_HOST = /^(169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200|fd00:ec2::254|\[fd00:ec2::254\])$/i
+
+const internalByNumber = (v) => isInternalHost(canonicalHost(v))
+const metadataByNumber = (v) => METADATA_ADDRESSES.has(canonicalHost(v))
+const METADATA_ADDRESSES = new Set(['169.254.169.254', '100.100.100.200', 'metadata.google.internal', 'fd00:ec2::254'])
 
 function urlHost(v) {
   const m = /^\s*(?:[a-z][a-z0-9+.-]*:)?\/\/(?:[^/@\s]*@)?(\[[^\]]+\]|[^/:?#\s]+)/i.exec(v)
@@ -125,8 +136,8 @@ export const RULES = [
   { id: 'proto.pollution', pl: 1, pts: 5, w: 'key', test: (k, n) => k === '__proto__' || /(?:^|[.\[])constructor(?:\.|\]?\[)prototype(?:\]|\.|\[|$)/.test(n || k) || /__proto__/.test(k) },
 
   // A parameter that carries a URL aimed at the inside of the network (SSRF)
-  { id: 'ssrf.metadata', pl: 1, pts: 5, w: 'value', test: (v) => METADATA_HOST.test(urlHost(v)) },
-  { id: 'ssrf.internal-host', pl: 2, pts: 3, w: 'value', test: (v) => PRIVATE_HOST.test(urlHost(v)) },
+  { id: 'ssrf.metadata', pl: 1, pts: 5, w: 'value', test: (v) => METADATA_HOST.test(urlHost(v)) || metadataByNumber(v) },
+  { id: 'ssrf.internal-host', pl: 2, pts: 3, w: 'value', test: (v) => PRIVATE_HOST.test(urlHost(v)) || internalByNumber(v) },
 
   // Template injection: a weak signal on its own
   { id: 'ssti.expression', pl: 2, pts: 2, w: 'value', test: (v) => /\{\{[^}]{0,60}(?:\d ?[*+\-/] ?\d|constructor|__class__|self\.|config)[^}]*\}\}|<%=?[^%]{1,60}%>|#\{[^}]{1,60}\}/.test(v) },

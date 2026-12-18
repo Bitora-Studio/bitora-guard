@@ -62,7 +62,7 @@ export function bitoraExpress(guard, { leaks = false } = {}) {
       try {
         const account = guard.accountOf(req.body)
         const type = typeof res.getHeader === 'function' ? String(res.getHeader('content-type') || '') : ''
-        guard.observe(req, { status: res.statusCode, account, user: req.user?.id ?? req.userId, ...(seen ? { body: seen.text(), contentType: type } : {}) })
+        guard.observe(req, { status: res.statusCode, headers: typeof res.getHeaders === 'function' ? res.getHeaders() : undefined, account, user: req.user?.id ?? req.userId, ...(seen ? { body: seen.text(), contentType: type } : {}) })
       } catch {
         /* observing never affects the answer */
       }

@@ -58,3 +58,12 @@ export function redact(text, canaryToken) {
   if (canaryToken) t = t.split(canaryToken).join('[redacted]')
   return t
 }
+
+// An opaque identifier for something that must not leave your server in the clear (a phone number, an e-mail, an account): the HMAC of the value with
+// the secret of the site, cut to 24 hexadecimal characters. The same value gives the same identifier on every instance of your server, so Bitora can
+// count how many different networks ask about it; nobody can go from the identifier back to the value, and another site gets another identifier.
+export async function opaque(secret, value) {
+  const key = await globalThis.crypto.subtle.importKey('raw', new TextEncoder().encode(String(secret || 'unlicensed')), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const mac = new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, new TextEncoder().encode('bitora-opaque-v1|' + String(value ?? '').trim().toLowerCase())))
+  return [...mac.slice(0, 12)].map((b) => b.toString(16).padStart(2, '0')).join('')
+}

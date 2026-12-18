@@ -29,7 +29,7 @@ export function bitoraHono(guard) {
     try {
       let account = ''
       if (copy && (copy.headers.get('content-type') || '').includes('json')) account = guard.accountOf(await copy.json())
-      guard.observe(c.req.raw, { status: c.res.status, account })
+      guard.observe(c.req.raw, { status: c.res.status, account, headers: c.res.headers })
     } catch {
       /* observing never affects the answer */
     }

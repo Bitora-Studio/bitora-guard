@@ -25,7 +25,7 @@ export function bitoraDeno(guard, handler) {
       })
     }
     const res = await handler(req, info)
-    guard.observe(view, { status: res.status })
+    guard.observe(view, { status: res.status, headers: res.headers })
     return res
   }
 }

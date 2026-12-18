@@ -23,6 +23,8 @@ import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 
+import { isPublicIp } from './addr.js'
+
 export class BlockedUrlError extends Error {
   constructor(reason, detail) {
     super('Blocked request (' + reason + ')' + (detail ? ': ' + detail : ''))
@@ -31,65 +33,8 @@ export class BlockedUrlError extends Error {
   }
 }
 
-// Expands an IPv6 address into its eight 16-bit groups (an embedded IPv4 tail counts as two groups). null if malformed.
-function groups(ip) {
-  let s = ip.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
-  const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s)
-  if (v4) {
-    const n = v4.slice(1).map(Number)
-    if (n.some((x) => x > 255)) return null
-    s = s.slice(0, v4.index) + ((n[0] << 8) | n[1]).toString(16) + ':' + ((n[2] << 8) | n[3]).toString(16)
-  }
-  const halves = s.split('::')
-  if (halves.length > 2) return null
-  const head = halves[0] ? halves[0].split(':') : []
-  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : []
-  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0
-  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return null
-  const all = [...head, ...Array(fill).fill('0'), ...tail].map((h) => parseInt(h || '0', 16))
-  return all.length === 8 && all.every((x) => x >= 0 && x <= 0xffff) ? all : null
-}
-
-function publicV4(a, b, c, d) {
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false // this network, private, loopback, multicast and reserved
-  if (a === 100 && b >= 64 && b <= 127) return false // carrier-grade NAT
-  if (a === 169 && b === 254) return false // link-local, where the cloud metadata service lives
-  if (a === 172 && b >= 16 && b <= 31) return false
-  if (a === 192 && b === 168) return false
-  if (a === 192 && b === 0 && c === 0) return false // IETF protocol assignments
-  if (a === 192 && b === 0 && c === 2) return false // documentation
-  if (a === 198 && (b === 18 || b === 19)) return false // benchmarking
-  if (a === 198 && b === 51 && c === 100) return false
-  if (a === 203 && b === 0 && c === 113) return false
-  return true
-}
-
-// isPublicIp says whether an address is one a visitor on the internet could be sending you to on purpose without it being
-// your own network: not private, loopback, link-local, carrier-grade NAT, multicast, documentation or reserved. IPv6
-// addresses that carry an IPv4 address (mapped, NAT64, 6to4) are judged by the IPv4 address inside.
-export function isPublicIp(ip) {
-  const kind = net.isIP(String(ip).replace(/^\[|\]$/g, ''))
-  if (kind === 4) {
-    const [a, b, c, d] = ip.split('.').map(Number)
-    return publicV4(a, b, c, d)
-  }
-  if (kind !== 6) return false
-  const g = groups(ip)
-  if (!g) return false
-  const [g0, g1, g2, g3, g4, g5, g6, g7] = g
-  const embedded = (hi, lo) => publicV4(hi >> 8, hi & 255, lo >> 8, lo & 255)
-  if (g.every((x) => x === 0) || (g.slice(0, 7).every((x) => x === 0) && g7 === 1)) return false // :: and ::1
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return embedded(g6, g7) // ::ffff:a.b.c.d
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return embedded(g6, g7) // ::a.b.c.d (deprecated)
-  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return embedded(g6, g7) // NAT64
-  if (g0 === 0x2002) return embedded(g1, g2) // 6to4
-  if ((g0 & 0xfe00) === 0xfc00) return false // unique local
-  if ((g0 & 0xffc0) === 0xfe80) return false // link-local
-  if ((g0 & 0xff00) === 0xff00) return false // multicast
-  if (g0 === 0x2001 && g1 === 0x0db8) return false // documentation
-  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return false // discard
-  return true
-}
+// isPublicIp lives in addr.js (it also runs on the edge); it is exported from here as it always was.
+export { isPublicIp }
 
 const hostAllowed = (host, allow) => !allow || allow.some((a) => (a.startsWith('.') ? host === a.slice(1) || host.endsWith(a) : host === a))
 
